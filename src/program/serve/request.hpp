@@ -51,6 +51,7 @@ protected:
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};
+    Relaxed relax{};   // relaxed drafting for this request (relaxed.hpp); a slot takes it over
     int req_ppl{};
     int req_ppl_t{};
     long long req_score{};

@@ -138,6 +138,17 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// Relaxed drafting (lossy, opt-in per request): optional, [n_tokens - 1]. A sampled window of a session that can
+    /// writes draft_probs[t], the probability row t's final distribution (after the request's filters) gives tokens[t + 1],
+    /// 0 for a token outside the kept list. A session that cannot leaves the array as it was: the caller zeroes it.
+    float* draft_probs = nullptr;
+};
+
+/// Relaxed drafting's rule for a model: the default threshold (0 = off) and the tokens it never applies to.
+struct RelaxedDrafting {
+    float p = 0.0f;                    ///< the start's --relaxed-drafting (a request's relax=P key overrides it)
+    int64_t special_from = INT64_MAX;  ///< ids from here on (control and tool tags) are never relaxed
+    int64_t call_open = -1, call_close = -1;   ///< nor is any token between these two tags
 };
 
 struct PrefillRequest {
@@ -172,6 +183,8 @@ class ModelSession {
 public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
+    /// Relaxed drafting's rule; the default is off, for a model whose windows fill no DecodeRequest::draft_probs.
+    virtual RelaxedDrafting relaxed_drafting() const { return {}; }
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's

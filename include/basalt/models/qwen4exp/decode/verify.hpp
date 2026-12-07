@@ -217,7 +217,9 @@ public:
     /// On: a sampled window also leaves draft_prob(t), the probability row t's final distribution gives the window's
     /// token t + 1 (t < T - 1), for relaxed acceptance.  The picks are unchanged.  Off by default; set per request.
     void set_draft_probe(bool on) { draft_probe_ = on; if (next_) next_->set_draft_probe(on); }
-    /// Valid after a sampled run() with the probe on.
+    /// Whether the last run() ran the probe (it is skipped on a greedy window, one row, or a head that did not sample).
+    bool draft_probed() const { return next_ ? next_->draft_probed() : fl_.probe; }
+    /// Valid after a run() with draft_probed().
     float draft_prob(int t) const { return next_ ? next_->draft_prob(t) : ((volatile float*) h_qp_)[t]; }
     /// After a sampled run(): row t's kept list at [t * kTopIds, (t + 1) * kTopIds), best first, -1 after it.
     /// nullptr after a window that did not sample.

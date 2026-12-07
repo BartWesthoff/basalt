@@ -12,6 +12,7 @@ public:
     int slot() const { return b_; }
 
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
+    basalt::model::RelaxedDrafting relaxed_drafting() const override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
     int prefill_window_rows() const override { return 0; }

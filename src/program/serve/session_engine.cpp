@@ -845,6 +845,7 @@ public:
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
         sbuf_.assign((size_t) max_window(), 0);
+        relax_begin();
         if (rt_.sfx && (!in_slot || solo_req))
             rt_.sfx->sync(ids32.data(), ids32.size());
     }
@@ -945,6 +946,12 @@ public:
         d.history_len = hist_n;
         req_sp.counter = draws_;
         tree_acc_ = -1;
+        relax_probed_ = relax.p > 0.0f && T > 1 && (size_t) T <= dprob_.size() + 1 && e0 == 0 && !tail_only &&
+                        (gguard == nullptr || !gguard->on());
+        if (relax_probed_) {
+            std::fill(dprob_.begin(), dprob_.begin() + (T - 1), 0.0f);
+            d.draft_probs = dprob_.data();
+        }
         if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
         const basalt::model::Result r = rt_.session().decode_window(d);
         if (r.ok() && tree_acc_ >= 0)
@@ -958,13 +965,25 @@ public:
     bool window_failed() const { return false; }
     bool window_refused() const { return refused_; }
     const char* window_error() const { return error_.c_str(); }
+    float default_relax() const override { return rt_.session().relaxed_drafting().p; }
+    // relaxed drafting (relaxed.hpp): armed for a sampled request without a logit bias, logprobs or the quality gate
+    void relax_begin() {
+        const bool sampled = !req_sp.greedy && req_temperature > 0.0f;
+        const float th = sampled && !req_bias_present && ppl == nullptr && req_logprobs < 0 ? req_relax : 0.0f;
+        relax.begin(rt_.session().relaxed_drafting(), th, ids.data(), n);
+        relax_probed_ = false;
+        dprob_.assign((size_t) std::max(1, max_window()), 0.0f);
+    }
     void relax_note_forced(int) {}
     int accept_drafts(int T) {
         if (tree_acc_ >= 0) return tree_acc_;
+        if (relax_probed_) return relax.accept(window.data(), outv.data(), dprob_.data(), T);
         int a = 0;
         while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
         return a;
     }
+    std::vector<float> dprob_;      // the window's draft probabilities (DecodeRequest::draft_probs)
+    bool relax_probed_ = false;     // this window asked for them
     int tree_acc_ = -1;
     bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
@@ -996,6 +1015,7 @@ public:
     }
     void on_token(int32_t tok) {
         if (rt_.sfx) rt_.sfx->append(tok);
+        relax.note(tok);
     }
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
@@ -1079,7 +1099,11 @@ public:
     void mark_loop_end() {}
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
-    void decode_end() {}
+    void decode_end() {
+        if (relax.p > 0.0f && produced_n > 1)   // (a request that went on in a slot reports there)
+            basalt::log::info("basalt relax", "P=%g: %lld of %lld tokens kept by the rule", (double) relax.p,
+                              (long long) relax.kept, (long long) produced_n);
+    }
 
 private:
     Flow prepare_image() override;

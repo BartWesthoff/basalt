@@ -24,6 +24,7 @@ struct SlotWin {
     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
     int match = 0;
     std::vector<int32_t> win, out, history;
+    std::vector<float> q;        // relaxed drafting: the probability each row gave its draft (empty: an exact window)
     float chance[basalt::spec::DraftPolicy::kMaxT] = {};
     Clock::time_point round0, tw0, tw1;
     basalt::model::DecodeRequest d;
@@ -132,6 +133,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    w.q.clear();
+    if (sl.relax.p > 0.0f && T > 1 && !(sl.guard != nullptr && sl.guard->on())) {
+        w.q.assign((size_t) T - 1, 0.0f);   // a session that fills none leaves the window exact
+        w.d.draft_probs = w.q.data();
+    }
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -197,6 +203,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<int32_t>& out_ = w.out;
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
+    else if (!w.q.empty()) a = sl.relax.accept(win_.data(), out_.data(), w.q.data(), T);
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
@@ -277,6 +284,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.p;
         sl.x = y;
         if (sl.sfx) sl.sfx->append(y);
+        sl.relax.note(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
@@ -427,6 +435,9 @@ void Runtime::end_slot(int b, const char* fin) {
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+    if (sl.relax.p > 0.0f)
+        basalt::log::info("basalt relax", "P=%g: %lld of %lld tokens kept by the rule", (double) sl.relax.p,
+                          (long long) sl.relax.kept, (long long) sl.produced);
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
                 (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded);

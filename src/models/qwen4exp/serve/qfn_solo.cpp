@@ -110,6 +110,9 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (pipe_on) ver_b.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
+    // relaxed drafting: the window's sampler also leaves each draft's probability under its row's distribution
+    const bool probe = r.draft_probs != nullptr && r.n_tokens > 1 && !sp.greedy && sp.temperature > 0.0f;
+    ver.set_draft_probe(probe);
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
@@ -123,6 +126,8 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
     if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    if (probe && ver.draft_probed())
+        for (int t = 0; t + 1 < r.n_tokens; ++t) r.draft_probs[t] = ver.draft_prob(t);
     return {};
 }
 

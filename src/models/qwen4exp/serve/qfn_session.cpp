@@ -68,6 +68,11 @@ const int32_t* QfnSession::batch_draw(const basalt::model::BatchView& v, int i, 
     return e_.win_out + r0_ + rows_ - v.head[i];
 }
 
+// the start's --relaxed-drafting and the tokens it never touches; only the solo windows fill the probabilities it needs
+basalt::model::RelaxedDrafting QfnSession::relaxed_drafting() const {
+    return {e_.o.relaxed_drafting, e_.o.relax_special_from, e_.o.relax_call_open, e_.o.relax_call_close};
+}
+
 Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
     QfnSession* self = this;
     std::string err;
