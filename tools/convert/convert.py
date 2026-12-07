@@ -283,7 +283,8 @@ def source_tensors(model: S.SourceModel, own_sections=()):
         a, n = g.data_start + t.offset, t.expected_bytes()
         tensors.append((name, p, a, n, t))
     order = {p: i for i, p in enumerate(model.paths)}
-    tensors.sort(key=lambda x: (order[x[1]], x[2]))      # sequential reads per shard
+    # sequential reads per shard; a side file an arch wrote (qwen4exp's re-rounded tensors) sorts after the shards
+    tensors.sort(key=lambda x: (order.get(x[1], len(order)), str(x[1]), x[2]))
     return kv, tensors
 
 
@@ -478,7 +479,11 @@ def convert(a) -> None:
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
-            if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv.get("tokenizer.ggml.tokens"):
+            bt, gt = base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens")
+            # unused reserved ids are named differently by converters (<|reserved_token_N|> vs [PADN]); same ids, same vocabulary
+            placeholder = lambda s: re.fullmatch(r"<\|reserved_token_\d+\|>|\[PAD\d+\]", s or "") is not None
+            if bt is None or gt is None or len(bt) != len(gt) or any(x != y and not (placeholder(x) and placeholder(y))
+                                                                       for x, y in zip(bt, gt)):
                 die(f"{a.sections_from}s vocabulary differs from the GGUFs; its drafter and vision sections would not fit")
     except S.ConvertError as e:
         err = str(e)

@@ -9,14 +9,17 @@
 // path's error against the reference has to be comparable to MMQ's own (at most 1.5x its RMS and 2x its worst row).
 // The pairs cover every format the kernels take: gate/up IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS, down Q2_0 IQ4_NL,
 // and a layer whose up rows have their own format (IQ2_S gate, IQ2_XXS up: MMQ runs a product per half).
+// Both widths the kernels are built at run: Flash-Next's (2560-wide, experts of 640 features, top 10 of 512) and the
+// 2048-wide shape's (512 features, top 8 of 256), whose down rows are whole super-blocks and take the i-quants (every
+// gate/up format against IQ3_S down, and every down format: IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS).
 // Part 1 (reference), per pair: 256 tokens over 64 experts, skewed routing - experts with 0 rows, with one, with
 // several 64-row tiles - an all-zero token, per-expert blobs at unrelated (2-byte aligned) addresses, three launches of
 // different expert ranges.  Part 2 (timing): one layer at the engine's chunks (2048, 3584, 8192 tokens; 512 experts,
 // top 10) on both paths and on MMQ's products alone (no gathers), for the IQ2_XS, IQ3_XXS and IQ3_S packs' most
 // common layers, with the grouping checked and a sample of rows against the reference.  The v2 kernels
-// (the v2 kernels: IQ3_XXS gate/up, IQ4_NL down) in both parts where a pair has them: against the reference as
+// (fused::native_v2_covers) in both parts where a pair has them: against the reference as
 // above, within a tenth of the fused path's own error of its outputs, and timed next to it.  --no-ref, --no-timing,
-// --only=NAME, --chunks=A,B.  Exit 77 without a CUDA device with int8 tensor cores.
+// --only=NAME, --chunks=A,B, --shape=flash|a3b (default: both).  Exit 77 without a CUDA device with int8 tensor cores.
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -41,7 +44,10 @@ namespace {
 namespace mmq = basalt::prefill::mmq;
 namespace fused = basalt::prefill::fused;
 
-constexpr int N = 2560, FF = 640, K = 10, GROUP = 16;
+// the shape under test (set per run in main): the width, an expert's features, the experts a token routes to, and the
+// timing part's expert count
+int N = 2560, FF = 640, K = 10, E_REAL = 512;
+constexpr int GROUP = 16;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -76,6 +82,7 @@ struct Geo {
     }
     fused::NativeGeom native(const Pair& p) const {
         fused::NativeGeom g;
+        g.n_embd = N; g.n_ff = FF;
         g.gu_type = (int) p.gu; g.d_type = (int) p.d; g.gu_row = gu_row; g.d_row = d_row; g.up_off = up_off;
         g.down_off = down_off;
         g.up_type = (int) p.up(); g.up_row = up_row;
@@ -105,7 +112,7 @@ std::vector<uint8_t> make_blob(const Pair& p, const Geo& g, std::mt19937& rng) {
     return b;
 }
 
-// ggml's dequantized weights: gate [640][2560], up [640][2560], down [2560][640]
+// ggml's dequantized weights: gate [FF][N], up [FF][N], down [N][FF]
 void dequant(const Pair& p, const Geo& g, const std::vector<uint8_t>& b, std::vector<float>& gu, std::vector<float>& dn) {
     const auto* tg = ggml_get_type_traits(p.gu);
     const auto* tu = ggml_get_type_traits(p.up());
@@ -172,7 +179,7 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
 struct MmqBufs {
     Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
     MmqBufs(const Pair& p, int64_t rows, int E)
-        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 1280 * 4), h((size_t) rows * FF * 4),
+        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 2 * FF * 4), h((size_t) rows * FF * 4),
           hq(mmq::q8_bytes(rows, FF)), dm((size_t) rows * N * 4), ident((size_t) rows * 4),
           bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::gu_slot_bytes(p.gu, p.up(), FF, N) + 4096),
           grp_d(GROUP * mmq::matrix_bytes(p.d, N, FF) + 4096) {}
@@ -215,17 +222,17 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
         }
         const uint8_t* b0 = blob[(size_t) order[j0]];
         mmq::Product gu;
-        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 1280; gu.w_cols = N;
+        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 2 * FF; gu.w_cols = N;
         gu.expert_bytes = direct ? stride : gub;
         gu.n = ngx; gu.xq = b.xq.p; gu.bounds = b.bounds.as<int32_t>() + j0; gu.ids = b.ident.as<int32_t>();
-        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 1280;
+        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 2 * FF;
         if (p.mixed()) {   // as expert_mmq.cpp: a product per half, the up rows at the gate's bytes into the slot
             gu.w_rows = FF;
             ctx.run(gu, s);
             gu.w = (const uint8_t*) gu.w + gb; gu.type = (int) p.up(); gu.dst = b.gu.as<float>() + FF;
         }
         ctx.run(gu, s);
-        mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s);
+        mmq::swiglu(b.gu.as<float>() + r0 * 2 * FF, b.h.as<float>() + r0 * FF, nr, FF, false, s);
         mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, (int) p.d, FF, FF, nr, s);
         mmq::Product dn;
         dn.w = direct ? (const void*) (b0 + geo.down_off) : b.grp_d.p; dn.type = (int) p.d; dn.w_rows = N; dn.w_cols = FF;
@@ -390,9 +397,9 @@ void reference_part(const Pair& p, cudaStream_t s) {
     if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst)
         throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's");
 
-    // v2 (the v2 kernels: IQ3_XXS gate/up, IQ4_NL down): against the reference as above, and next to the kernels
+    // v2 (fused::native_v2_covers): against the reference as above, and next to the kernels
     // above it differs only in the rounding order (H's int8 codes may move by one)
-    if (p.gu == GGML_TYPE_IQ3_XXS || p.d == GGML_TYPE_IQ4_NL) {
+    if (N == 2560 && fused::native_v2_covers((int) p.gu, (int) p.d, (int) p.up())) {
         fused::native_v2_override(1);
         if (!fused::native_v2_ready()) {
             std::printf("  v2: does not run on this device - skipped\n");
@@ -427,11 +434,11 @@ void reference_part(const Pair& p, cudaStream_t s) {
 
 // part 2: one layer at a real chunk, timed
 void timing_part(const Pair& p, int T, cudaStream_t s) {
-    constexpr int E = 512;
+    const int E = E_REAL;
     const Geo geo(p);
     std::mt19937 rng(1360);
     const int64_t rows = (int64_t) T * K;
-    // 512 distinct blobs - the products read each once per tile, as the engine does
+    // E distinct blobs - the products read each once per tile, as the engine does
     // at a stride of whole blocks of both formats (MMQ's expert stride counts blocks), + MMQ's read past the end
     size_t unit = ggml_type_size(p.gu);
     while (unit % ggml_type_size(p.d) != 0 || unit % 16 != 0) unit += ggml_type_size(p.gu);
@@ -581,7 +588,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
             throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's (timing)");
     }
     // v2 at the real shape: timed back to back, and against the fused kernels' outputs above
-    if (p.gu == GGML_TYPE_IQ3_XXS || p.d == GGML_TYPE_IQ4_NL) {
+    if (N == 2560 && fused::native_v2_covers((int) p.gu, (int) p.d, (int) p.up())) {
         fused::native_v2_override(1);
         if (fused::native_v2_ready()) {
             for (float spent = 0; spent < 300.0f;) spent += once(fused_run);
@@ -613,21 +620,30 @@ int main(int argc, char** argv) {
         if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
         if (!fused::available()) { std::printf("the fused kernels need int8 tensor cores: skipped\n"); return 77; }
         if (!mmq::built()) { std::printf("no MMQ in this build\n"); return 1; }
-        const std::vector<Pair> pairs = {
+        const std::vector<Pair> flash = {
             {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S / Q2_0"},       {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, "IQ2_XXS / Q2_0"},
             {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, "IQ2_XS / IQ4_NL"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "IQ3_XXS / IQ4_NL"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, "IQ3_S / IQ4_NL"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, "IQ4_XS / Q2_0"},
             {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S+IQ2_XXS / Q2_0", GGML_TYPE_IQ2_XXS}};
+        // the 2048-wide shape: every gate/up format against IQ3_S down, then every other down format
+        const std::vector<Pair> a3b = {
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ3_S / IQ3_S"},       {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, "IQ2_S / IQ3_S"},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, "IQ2_XXS / IQ3_S"},   {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S, "IQ2_XS / IQ3_S"},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQ3_XXS / IQ3_S"},   {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, "IQ2_S / IQ2_S"},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, "IQ2_XXS / IQ2_XS"}, {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, "IQ2_XS / IQ3_XXS"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XXS, "IQ3_S / IQ2_XXS"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
-        for (int i = 1; i < argc; ++i)
+        const char* shape = nullptr;  // --shape=flash or a3b: one width
+        for (int i = 1; i < argc; ++i) {
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
+            if (std::strncmp(argv[i], "--shape=", 8) == 0) shape = argv[i] + 8;
+        }
         bool timing = true, ref = true;   // --no-timing, --no-ref: skip a part
-        std::vector<int> chunks = {2048, 3584, 8192};   // --chunks=A,B: the timing part's chunk sizes
+        std::vector<int> chunks;          // --chunks=A,B: the timing part's chunk sizes (default: the shape's)
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--no-timing") == 0) timing = false;
             if (std::strcmp(argv[i], "--no-ref") == 0) ref = false;
             if (std::strncmp(argv[i], "--chunks=", 9) == 0) {
-                chunks.clear();
                 for (const char* c = argv[i] + 9; *c;) {
                     chunks.push_back(std::atoi(c));
                     while (*c && *c != ',') ++c;
@@ -637,17 +653,32 @@ int main(int argc, char** argv) {
         }
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
-        for (const Pair& p : pairs) {
-            if (only && std::string(p.name).find(only) == std::string::npos) continue;
-            if (!fused::native_supported((int) p.gu, (int) p.d, (int) p.up()))
-                throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
-            if (ref) reference_part(p, s);
-        }
-        if (timing) {
-            // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's
-            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3]}) {
+        struct Shape {
+            const char* name;
+            int n, ff, k, e;
+            const std::vector<Pair>* pairs;
+            std::vector<size_t> timed;      // the pairs the timing part runs
+            std::vector<int> chunks;        // at these chunk sizes
+        };
+        // timed - Flash-Next: the IQ2_XS pack's layers (IQ2_S / Q2_0, IQ2_XXS / Q2_0), the IQ3_S pack's most common,
+        // IQ3_XXS's, and IQ2_XS gate/up's; the 2048-wide shape: a non-uniform 3-bit GGUF's most common layers
+        const std::vector<Shape> shapes = {{"flash", 2560, 640, 10, 512, &flash, {0, 1, 4, 3, 2}, {2048, 3584, 8192}},
+                                           {"a3b", 2048, 512, 8, 256, &a3b, {0, 1, 2}, {2048, 8192}}};
+        for (const Shape& sh : shapes) {
+            if (shape && std::strcmp(shape, sh.name) != 0) continue;
+            N = sh.n; FF = sh.ff; K = sh.k; E_REAL = sh.e;
+            std::printf("shape %s: %d-wide, experts of %d features, top %d of %d\n", sh.name, N, FF, K, E_REAL);
+            for (const Pair& p : *sh.pairs) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
-                for (int T : chunks) timing_part(p, T, s);
+                if (!fused::native_supported((int) p.gu, (int) p.d, (int) p.up(), N, FF))
+                    throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
+                if (ref) reference_part(p, s);
+            }
+            if (!timing) continue;
+            for (size_t i : sh.timed) {
+                const Pair& p = (*sh.pairs)[i];
+                if (only && std::string(p.name).find(only) == std::string::npos) continue;
+                for (int T : chunks.empty() ? sh.chunks : chunks) timing_part(p, T, s);
             }
         }
         ck(cudaStreamDestroy(s), "destroy");
