@@ -124,9 +124,7 @@ const MmqPlan& mmq_plan() {
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
-            // local: the MMQ IQ1_S instance fails prefill_mmq_iq1s_test on this build (rel RMS > 1), so IQ1_S layers take the FP16 path
-            const bool iq1s = gt == 19 || ut == 19 || dt == 19;
-            if (iq1s || !mmq::fits(gt, ut == gt ? 2 * FF : FF) || !mmq::fits(ut, FF) || !mmq::fits(dt, N)) {
+            if (!mmq::fits(gt, ut == gt ? 2 * FF : FF) || !mmq::fits(ut, FF) || !mmq::fits(dt, N)) {
                 // Q6_K experts never take the FP16 path: a build without their MMQ instance refuses the pack
                 if (gt == 14 || dt == 14) {
                     basalt::log::error("basalt", "prefill: layer %lld has Q6_K experts and no MMQ kernel takes them", (long long) l);
